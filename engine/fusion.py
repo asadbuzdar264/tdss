@@ -1,0 +1,508 @@
+from typing import Dict, Any, List, Optional
+import pandas as pd
+import logging
+from core.regime import RegimeEngine
+
+logger = logging.getLogger("Antigravity.Fusion")
+
+class FusionEngine:
+    """
+    Aggregates signals from various sources to produce a final trading decision.
+    """
+    def __init__(self, regime_engine: RegimeEngine):
+        self.regime_engine = regime_engine
+
+    def is_no_trade_zone(self, regime: Dict[str, Any]) -> bool:
+        """
+        Check if trading should be halted based on market regime.
+        
+        Args:
+            regime: Regime analysis dictionary
+            
+        Returns:
+            True if in a no-trade zone, False otherwise
+        """
+        # No trade if confidence is too low
+        if regime.get('confidence', 0) < 0.3:
+            return True
+            
+        # No trade if volatility is extremely low (dead market)
+        if regime.get('volatility') == 'low_volatility' and regime.get('is_ranging'):
+            return True
+            
+        return False
+
+    def calculate_fusion_score(self, data: pd.DataFrame, indicators: Dict[str, Any], 
+                             patterns: List[Dict[str, Any]]) -> float:
+        """
+        Calculate the final fusion score (0-100).
+        
+        Args:
+            data: OHLCV DataFrame
+            indicators: Dictionary of calculated indicators
+            patterns: List of detected patterns
+            
+        Returns:
+            Fusion score (0-100)
+        """
+        # 1. Detect Regime
+        regime = self.regime_engine.detect_regime(data)
+        
+        # Check for no-trade zone
+        if self.is_no_trade_zone(regime):
+            return 50.0  # Neutral score
+            
+        # Get weights
+        ind_weights = self.get_indicator_weights(regime)
+        pat_weights = self.get_pattern_weights(regime)
+        
+        # 2. Normalize Indicators (-1 to +1)
+        ind_scores = {}
+        
+        # RSI
+        rsi = indicators.get('rsi')
+        if rsi is not None:
+            if rsi > 70: ind_scores['rsi'] = -1.0
+            elif rsi < 30: ind_scores['rsi'] = 1.0
+            else: ind_scores['rsi'] = 0.0
+        else:
+            ind_scores['rsi'] = 0.0
+            
+        # MACD
+        macd = indicators.get('macd')
+        if macd is not None:
+            hist = macd.get('histogram', 0)
+            if hist > 0: ind_scores['macd'] = 1.0
+            elif hist < 0: ind_scores['macd'] = -1.0
+            else: ind_scores['macd'] = 0.0
+        else:
+            ind_scores['macd'] = 0.0
+            
+        # EMA (Price vs EMA)
+        ema = indicators.get('ema')
+        current_price = data['close'].iloc[-1] if not data.empty else 0
+        if ema is not None:
+            if current_price > ema: ind_scores['ema'] = 1.0
+            elif current_price < ema: ind_scores['ema'] = -1.0
+            else: ind_scores['ema'] = 0.0
+        else:
+            ind_scores['ema'] = 0.0
+            
+        # Bollinger Bands
+        bb = indicators.get('bollinger')
+        if bb is not None:
+            upper = bb.get('upper')
+            lower = bb.get('lower')
+            if upper and current_price > upper:
+                # Breakout in trend, mean reversion in range
+                ind_scores['bollinger'] = 1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else -1.0
+            elif lower and current_price < lower:
+                ind_scores['bollinger'] = -1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else 1.0
+            else:
+                ind_scores['bollinger'] = 0.0
+        else:
+            ind_scores['bollinger'] = 0.0
+            
+        # Volume (OBV trend or Volume SMA)
+        # Simplified: if volume > avg, confirm trend
+        vol_sma = indicators.get('volume_sma')
+        current_vol = data['volume'].iloc[-1] if not data.empty else 0
+        if vol_sma and current_vol > vol_sma:
+            # High volume confirms the current price direction
+            # Use price direction relative to open
+            is_green = data['close'].iloc[-1] > data['open'].iloc[-1]
+            ind_scores['volume'] = 1.0 if is_green else -1.0
+        else:
+            ind_scores['volume'] = 0.0
+
+        # 3. Score Patterns
+        pat_score_total = 0.0
+        
+        # Map pattern names to weights keys
+        # Assuming pattern dict has 'name' and 'type' (bullish/bearish)
+        # This requires patterns to be standardized. 
+        # For now, we'll assume a simple list of detected pattern names for the current candle.
+        
+        # We need to map the pattern names from core/patterns.py to the keys in get_pattern_weights
+        # core/patterns.py names: 'doji', 'hammer', 'shooting_star' (mapped to pinbar?), 'engulfing', 'tweezer_top', 'tweezer_bottom'
+        
+        for pat in patterns:
+            p_name = pat.get('name', '').lower()
+            p_type = pat.get('type', 'neutral') # bullish, bearish
+            
+            # Map specific names to weight categories
+            weight_key = p_name
+            if 'engulfing' in p_name: weight_key = 'engulfing'
+            elif 'tweezer' in p_name: weight_key = 'tweezer'
+            elif 'pinbar' in p_name or 'shooting_star' in p_name: weight_key = 'pinbar'
+            
+            weight = pat_weights.get(weight_key, 0.1)
+            
+            score = 0.0
+            if p_type == 'bullish': score = 1.0
+            elif p_type == 'bearish': score = -1.0
+            
+            pat_score_total += score * weight
+
+        # 4. Aggregate Scores
+        # Weighted sum of indicators
+        ind_score_total = sum(ind_scores.get(k, 0) * ind_weights.get(k, 0) for k in ind_weights)
+        
+        # Normalize weights sum (in case they don't sum to 1)
+        ind_weight_sum = sum(ind_weights.values())
+        if ind_weight_sum > 0:
+            ind_score_total /= ind_weight_sum
+            
+        # Resolve conflicts and combine
+        final_raw_score = self.resolve_conflicts(ind_score_total, pat_score_total, regime)
+        
+        # 5. Normalize to 0-100
+        # Raw score is between -1 and 1
+        # Map -1 -> 0, 0 -> 50, 1 -> 100
+        fusion_score = (final_raw_score + 1) * 50
+        
+        # Clamp
+        fusion_score = max(0.0, min(100.0, fusion_score))
+        
+        return round(fusion_score, 2)
+
+    def resolve_conflicts(self, ind_score_total: float, pat_score_total: float, regime: Dict[str, Any]) -> float:
+        """
+        Resolve conflicts between indicator and pattern scores.
+        
+        Args:
+            ind_score_total: Weighted sum of indicator scores (-1 to 1)
+            pat_score_total: Weighted sum of pattern scores (-1 to 1)
+            regime: Regime analysis dictionary
+            
+        Returns:
+            Adjusted combined raw score (-1 to 1)
+        """
+        # If signs match, no conflict (or both neutral)
+        if (ind_score_total > 0 and pat_score_total > 0) or \
+           (ind_score_total < 0 and pat_score_total < 0) or \
+           (ind_score_total == 0 or pat_score_total == 0):
+            # Simple weighted average (70% Ind, 30% Pat)
+            return (ind_score_total * 0.7) + (pat_score_total * 0.3)
+            
+        # Conflict detected (Opposite signs)
+        primary_regime = regime.get('primary_regime', 'neutral')
+        
+        # Default resolution: Penalty for conflict
+        conflict_penalty = 0.8 # Reduce magnitude by 20%
+        
+        if primary_regime == 'uptrend':
+            # In uptrend, favor bullish signal
+            if ind_score_total > 0: # Indicators bullish (trend following)
+                # Pattern bearish (likely pullback/reversal attempt)
+                # Favor indicators but reduce confidence
+                combined = (ind_score_total * 0.8) + (pat_score_total * 0.2)
+            else: # Indicators bearish (divergence?) vs Pattern bullish (continuation)
+                # If pattern is bullish in uptrend, it's likely a dip buy
+                # Give pattern more weight than usual
+                combined = (ind_score_total * 0.4) + (pat_score_total * 0.6)
+                
+        elif primary_regime == 'downtrend':
+            # In downtrend, favor bearish signal
+            if ind_score_total < 0: # Indicators bearish
+                combined = (ind_score_total * 0.8) + (pat_score_total * 0.2)
+            else: # Indicators bullish vs Pattern bearish
+                combined = (ind_score_total * 0.4) + (pat_score_total * 0.6)
+                
+        elif primary_regime == 'ranging':
+            # In range, favor patterns (reversals) over trend indicators
+            # Give patterns higher weight
+            combined = (ind_score_total * 0.3) + (pat_score_total * 0.7)
+            
+        else:
+            # Neutral/Unknown - high uncertainty
+            combined = (ind_score_total * 0.5) + (pat_score_total * 0.5)
+            conflict_penalty = 0.5 # Heavy penalty
+            
+        return combined * conflict_penalty
+
+    def calculate_multi_timeframe_score(self, current_tf_score: float, higher_tf_scores: Dict[str, float]) -> float:
+        """
+        Calculate the final score aggregating multiple timeframes.
+        
+        Args:
+            current_tf_score: Fusion score for the current trading timeframe (0-100)
+            higher_tf_scores: Dictionary of scores from higher timeframes (e.g., {'1h': 65, '4h': 70})
+            
+        Returns:
+            Aggregated multi-timeframe score (0-100)
+        """
+        if not higher_tf_scores:
+            return current_tf_score
+            
+        # Weighting: 50% Current TF, 50% Higher TFs (Average)
+        avg_higher_tf_score = sum(higher_tf_scores.values()) / len(higher_tf_scores)
+        
+        # Check for major divergence
+        # If Current is Buy (>60) and Higher is Strong Sell (<40), or vice versa
+        if (current_tf_score > 60 and avg_higher_tf_score < 40) or \
+           (current_tf_score < 40 and avg_higher_tf_score > 60):
+            # Major conflict: Veto the trade or severely penalize
+            # Return neutral-ish score leaning towards higher TF
+            return (current_tf_score * 0.2) + (avg_higher_tf_score * 0.8)
+            
+        # Normal weighted average
+        final_score = (current_tf_score * 0.5) + (avg_higher_tf_score * 0.5)
+        
+        return round(final_score, 2)
+
+    def get_fusion_summary(self, data: pd.DataFrame, indicators: Dict[str, Any], 
+                         patterns: List[Dict[str, Any]], higher_tf_scores: Dict[str, float]) -> Dict[str, Any]:
+        """
+        Generate a detailed summary of the fusion process.
+        
+        Args:
+            data: OHLCV DataFrame
+            indicators: Dictionary of calculated indicators
+            patterns: List of detected patterns
+            higher_tf_scores: Dictionary of scores from higher timeframes
+            
+        Returns:
+            Dictionary containing detailed fusion analysis
+        """
+        # 1. Detect Regime
+        regime = self.regime_engine.detect_regime(data)
+        
+        # 2. Check No-Trade Zone
+        no_trade = self.is_no_trade_zone(regime)
+        
+        # 3. Get Weights
+        ind_weights = self.get_indicator_weights(regime)
+        pat_weights = self.get_pattern_weights(regime)
+        
+        # 4. Calculate Scores (Re-implementing logic to capture details)
+        # Note: Ideally, calculate_fusion_score should be refactored to return this detail,
+        # but for now we'll duplicate the calculation steps to keep the API clean.
+        
+        # Indicator Scores
+        ind_scores = {}
+        rsi = indicators.get('rsi')
+        if rsi is not None:
+            if rsi > 70: ind_scores['rsi'] = -1.0
+            elif rsi < 30: ind_scores['rsi'] = 1.0
+            else: ind_scores['rsi'] = 0.0
+        else: ind_scores['rsi'] = 0.0
+            
+        macd = indicators.get('macd')
+        if macd is not None:
+            hist = macd.get('histogram', 0)
+            if hist > 0: ind_scores['macd'] = 1.0
+            elif hist < 0: ind_scores['macd'] = -1.0
+            else: ind_scores['macd'] = 0.0
+        else: ind_scores['macd'] = 0.0
+            
+        ema = indicators.get('ema')
+        current_price = data['close'].iloc[-1] if not data.empty else 0
+        if ema is not None:
+            if current_price > ema: ind_scores['ema'] = 1.0
+            elif current_price < ema: ind_scores['ema'] = -1.0
+            else: ind_scores['ema'] = 0.0
+        else: ind_scores['ema'] = 0.0
+            
+        bb = indicators.get('bollinger')
+        if bb is not None:
+            upper = bb.get('upper')
+            lower = bb.get('lower')
+            if upper and current_price > upper:
+                ind_scores['bollinger'] = 1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else -1.0
+            elif lower and current_price < lower:
+                ind_scores['bollinger'] = -1.0 if regime['primary_regime'] in ['uptrend', 'downtrend'] else 1.0
+            else: ind_scores['bollinger'] = 0.0
+        else: ind_scores['bollinger'] = 0.0
+            
+        vol_sma = indicators.get('volume_sma')
+        current_vol = data['volume'].iloc[-1] if not data.empty else 0
+        if vol_sma and current_vol > vol_sma:
+            is_green = data['close'].iloc[-1] > data['open'].iloc[-1]
+            ind_scores['volume'] = 1.0 if is_green else -1.0
+        else: ind_scores['volume'] = 0.0
+
+        # Pattern Scores
+        pat_score_total = 0.0
+        detected_patterns_summary = []
+        for pat in patterns:
+            p_name = pat.get('name', '').lower()
+            p_type = pat.get('type', 'neutral')
+            
+            weight_key = p_name
+            if 'engulfing' in p_name: weight_key = 'engulfing'
+            elif 'tweezer' in p_name: weight_key = 'tweezer'
+            elif 'pinbar' in p_name or 'shooting_star' in p_name: weight_key = 'pinbar'
+            
+            weight = pat_weights.get(weight_key, 0.1)
+            
+            score = 0.0
+            if p_type == 'bullish': score = 1.0
+            elif p_type == 'bearish': score = -1.0
+            
+            pat_score_total += score * weight
+            detected_patterns_summary.append({
+                'name': p_name,
+                'type': p_type,
+                'weight': weight,
+                'score': score
+            })
+
+        # Aggregation
+        ind_score_total = sum(ind_scores.get(k, 0) * ind_weights.get(k, 0) for k in ind_weights)
+        ind_weight_sum = sum(ind_weights.values())
+        if ind_weight_sum > 0:
+            ind_score_total /= ind_weight_sum
+            
+        # Conflict Resolution
+        raw_score_before_conflict = (ind_score_total * 0.7) + (pat_score_total * 0.3)
+        raw_score_after_conflict = self.resolve_conflicts(ind_score_total, pat_score_total, regime)
+        conflict_penalty_applied = abs(raw_score_after_conflict) < abs(raw_score_before_conflict)
+        
+        # Normalization
+        current_tf_score = max(0.0, min(100.0, (raw_score_after_conflict + 1) * 50))
+        if no_trade:
+            current_tf_score = 50.0
+            
+        # Multi-timeframe
+        final_score = self.calculate_multi_timeframe_score(current_tf_score, higher_tf_scores)
+        
+        return {
+            'timestamp': data.index[-1].isoformat() if not data.empty else None,
+            'final_score': final_score,
+            'regime': regime,
+            'signals': {
+                'indicators': ind_scores,
+                'patterns': detected_patterns_summary
+            },
+            'weights': {
+                'indicators': ind_weights,
+                'patterns': pat_weights
+            },
+            'analysis': {
+                'no_trade_zone': no_trade,
+                'indicator_total_raw': ind_score_total,
+                'pattern_total_raw': pat_score_total,
+                'conflict_penalty_applied': conflict_penalty_applied,
+                'current_tf_score': current_tf_score
+            },
+            'multi_timeframe': {
+                'higher_tf_scores': higher_tf_scores
+            }
+        }
+
+    def get_indicator_weights(self, regime: Dict[str, Any]) -> Dict[str, float]:
+        """
+        Get dynamic indicator weights based on market regime.
+        
+        Args:
+            regime: Regime analysis dictionary
+            
+        Returns:
+            Dictionary of indicator weights
+        """
+        primary_regime = regime.get('primary_regime', 'neutral')
+        volatility = regime.get('volatility', 'normal')
+        
+        # Default weights (neutral)
+        weights = {
+            'ema': 0.2,
+            'macd': 0.2,
+            'rsi': 0.2,
+            'bollinger': 0.2,
+            'volume': 0.2
+        }
+        
+        if primary_regime == 'uptrend' or primary_regime == 'downtrend':
+            # Trend following: Favor EMA, MACD
+            weights = {
+                'ema': 0.35,
+                'macd': 0.30,
+                'rsi': 0.10,  # Oscillators less reliable in strong trends
+                'bollinger': 0.10,
+                'volume': 0.15
+            }
+        elif primary_regime == 'ranging':
+            # Mean reversion: Favor RSI, Bollinger
+            weights = {
+                'ema': 0.10,  # Trend indicators lag/whipsaw in ranges
+                'macd': 0.10,
+                'rsi': 0.35,
+                'bollinger': 0.35,
+                'volume': 0.10
+            }
+            
+        # Adjust for volatility
+        if volatility == 'high_volatility':
+            # Reduce confidence in lagging indicators, favor price action (handled elsewhere)
+            # Slightly increase volume importance
+            weights['volume'] += 0.05
+            # Normalize
+            total = sum(weights.values())
+            weights = {k: v / total for k, v in weights.items()}
+            
+        return weights
+
+    def get_pattern_weights(self, regime: Dict[str, Any]) -> Dict[str, float]:
+        """
+        Get dynamic pattern weights based on market regime.
+        
+        Args:
+            regime: Regime analysis dictionary
+            
+        Returns:
+            Dictionary of pattern weights
+        """
+        primary_regime = regime.get('primary_regime', 'neutral')
+        volatility = regime.get('volatility', 'normal')
+        
+        # Default weights (neutral)
+        weights = {
+            'doji': 0.1,
+            'hammer': 0.2,
+            'pinbar': 0.2,
+            'engulfing': 0.2,
+            'tweezer': 0.15,
+            'bos': 0.15,
+            'orderblock': 0.2,
+            'fvg': 0.15,
+            'liquidity_sweep': 0.15
+        }
+        
+        if primary_regime == 'uptrend' or primary_regime == 'downtrend':
+            # Trend following: Favor continuation patterns
+            weights = {
+                'doji': 0.05,
+                'hammer': 0.15, # Can be continuation pullback
+                'pinbar': 0.15,
+                'engulfing': 0.20, # Strong signal if aligned
+                'tweezer': 0.10,
+                'bos': 0.30, # Strongest trend confirmation
+                'orderblock': 0.25, # Entry zones
+                'fvg': 0.20,
+                'liquidity_sweep': 0.10
+            }
+        elif primary_regime == 'ranging':
+            # Mean reversion: Favor reversal patterns
+            weights = {
+                'doji': 0.15, # Indecision at range edges
+                'hammer': 0.25,
+                'pinbar': 0.25,
+                'engulfing': 0.25,
+                'tweezer': 0.20,
+                'bos': 0.05, # Often false breaks
+                'orderblock': 0.15,
+                'fvg': 0.10,
+                'liquidity_sweep': 0.20 # Range edge sweeps
+            }
+            
+        # Adjust for volatility
+        if volatility == 'high_volatility':
+            # Reduce confidence in weak patterns
+            weights['doji'] *= 0.5
+            weights['tweezer'] *= 0.5
+            # Normalize
+            total = sum(weights.values())
+            weights = {k: v / total for k, v in weights.items()}
+            
+        return weights

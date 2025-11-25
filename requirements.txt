@@ -1,0 +1,6 @@
+pandas
+numpy
+ccxt
+python-dotenv
+streamlit
+cryptography
