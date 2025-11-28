@@ -19,8 +19,8 @@ class RateLimiter:
     
     def __init__(self, requests_per_second: float, burst_size: Optional[int] = None):
         self.rate = requests_per_second
-        self.burst_size = burst_size or int(requests_per_second * 2)
-        self.tokens = self.burst_size
+        self.burst_size = burst_size or int(requests_per_second) # Default burst = 1 second worth
+        self.tokens = float(self.burst_size)
         self.last_update = time.time()
         self.request_times = deque(maxlen=1000)
     
@@ -45,6 +45,9 @@ class RateLimiter:
             self.tokens -= tokens
             self.request_times.append(time.time())
             return True
+        
+        # If not enough tokens, return False immediately
+        return False
         
         return False
     

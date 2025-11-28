@@ -1,0 +1,38 @@
+# TDSS 3.0 Lite Dockerfile
+# Optimized for <500MB image size
+
+# Stage 1: Builder
+FROM python:3.9-slim as builder
+
+WORKDIR /app
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install python deps
+COPY requirements_lite.txt .
+RUN pip install --user --no-cache-dir -r requirements_lite.txt
+
+# Stage 2: Runtime
+FROM python:3.9-slim
+
+WORKDIR /app
+
+# Copy installed deps from builder
+COPY --from=builder /root/.local /root/.local
+
+# Copy source code
+COPY . .
+
+# Environment setup
+ENV PATH=/root/.local/bin:$PATH
+ENV PYTHONUNBUFFERED=1
+
+# Run as non-root user for security
+RUN useradd -m tdss
+USER tdss
+
+# Entry point
+CMD ["python", "run_autonomous.py"]

@@ -240,6 +240,7 @@ class SelfHealingSystem:
         
         if self.error_patterns[error_type] >= threshold:
             logger.warning(f"Error pattern detected: {error_type} (count: {self.error_patterns[error_type]})")
+            self.trigger_healing(error_type)
             return True
         return False
     

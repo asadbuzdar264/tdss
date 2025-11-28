@@ -1,0 +1,37 @@
+# TDSS 3.0 Lite Requirements
+# Core dependencies for autonomous operation
+# Usage: pip install -r requirements_lite.txt
+
+# --- Core System ---
+requests>=2.28.0
+python-dotenv>=1.0.0
+psutil>=5.9.0
+schedule>=1.2.0  # For timing jobs
+
+# --- Data & Math (Optimized) ---
+# Use specific versions to avoid bloat
+numpy>=1.24.0
+pandas>=2.0.0
+polars>=0.19.0  # Faster, lighter alternative to pandas
+
+# --- Exchange Connectivity ---
+ccxt>=4.0.0
+
+# --- Database ---
+# SQLite is built-in, but if using async
+aiosqlite>=0.19.0
+
+# --- ML Inference (CPU Optimized) ---
+# onnxruntime is much smaller than torch/tensorflow
+onnxruntime>=1.16.0
+scikit-learn>=1.3.0  # For lighter models
+
+# --- Notifications ---
+# Standard lib smtplib used for email
+# Optional:
+python-telegram-bot>=20.0  # If telegram is enabled
+
+# --- Web/API (Optional for Dashboard) ---
+# streamlit  <-- REMOVED for Lite Core
+# fastapi    <-- Optional for API exposure
+# uvicorn    <-- Optional for API exposure

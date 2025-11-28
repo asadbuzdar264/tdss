@@ -4,6 +4,7 @@ Implements immutable append-only storage for audit events using SQLite with WAL 
 """
 
 import sqlite3
+import json
 import logging
 from typing import List, Optional, Dict, Any
 from pathlib import Path
@@ -78,6 +79,15 @@ class AuditStorage:
                 
                 event_dict = event.to_dict()
                 
+                # Serialize dict/list fields to JSON string
+                details = event_dict['details']
+                if isinstance(details, (dict, list)):
+                    details = json.dumps(details)
+                    
+                context = event_dict.get('context')
+                if isinstance(context, (dict, list)):
+                    context = json.dumps(context)
+                
                 cursor.execute("""
                     INSERT INTO audit_events (
                         timestamp, event_type, user_id, session_id,
@@ -91,8 +101,8 @@ class AuditStorage:
                     event_dict.get('entity_type'),
                     event_dict.get('entity_id'),
                     event_dict['action'],
-                    event_dict['details'],
-                    event_dict.get('context'),
+                    details,
+                    context,
                     event_dict['checksum']
                 ))
                 
@@ -116,6 +126,15 @@ class AuditStorage:
                 for event in events:
                     event_dict = event.to_dict()
                     
+                    # Serialize dict/list fields to JSON string
+                    details = event_dict['details']
+                    if isinstance(details, (dict, list)):
+                        details = json.dumps(details)
+                        
+                    context = event_dict.get('context')
+                    if isinstance(context, (dict, list)):
+                        context = json.dumps(context)
+                    
                     cursor.execute("""
                         INSERT INTO audit_events (
                             timestamp, event_type, user_id, session_id,
@@ -129,8 +148,8 @@ class AuditStorage:
                         event_dict.get('entity_type'),
                         event_dict.get('entity_id'),
                         event_dict['action'],
-                        event_dict['details'],
-                        event_dict.get('context'),
+                        details,
+                        context,
                         event_dict['checksum']
                     ))
                     
