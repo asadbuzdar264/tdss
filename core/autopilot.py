@@ -89,18 +89,7 @@ class AutoPilot:
     def _init_components(self):
         """Initialize all subsystems."""
         # 1. Exchange (Lazy)
-        api_key = os.getenv('BINANCE_API_KEY')
-        api_secret = os.getenv('BINANCE_API_SECRET')
-        if api_key and api_secret:
-            self.exchange = ccxt.binance({
-                'apiKey': api_key,
-                'secret': api_secret,
-                'enableRateLimit': True,
-            })
-            self.exchange.set_sandbox_mode(True) # Default to sandbox for safety
-        else:
-            self.exchange = None
-            logger.warning("No API keys found. Exchange not initialized.")
+        self._init_exchange()
 
         # 2. Analysis
         self.ts = TimeSeries(self.symbol)
@@ -128,12 +117,33 @@ class AutoPilot:
         self.notifier = NotificationManager()
         self.notifier.start()
         
-        self.healer = SelfHealingSystem(self)
+        self.shs = SelfHealingSystem(self)
         self.guards = SafetyGuards(self.config.get('safety', {}))
         
         # State
         self.current_position = None
         self.daily_pnl = 0.0
+
+    def _init_exchange(self) -> bool:
+        """Initialize exchange connection."""
+        api_key = os.getenv('BINANCE_API_KEY')
+        api_secret = os.getenv('BINANCE_API_SECRET')
+        if api_key and api_secret:
+            try:
+                self.exchange = ccxt.binance({
+                    'apiKey': api_key,
+                    'secret': api_secret,
+                    'enableRateLimit': True,
+                })
+                self.exchange.set_sandbox_mode(True) # Default to sandbox for safety
+                return True
+            except Exception as e:
+                logger.error(f"Exchange init failed: {e}")
+                return False
+        else:
+            self.exchange = None
+            logger.warning("No API keys found. Exchange not initialized.")
+            return False
 
     def _setup_signal_handlers(self):
         """Handle SIGINT/SIGTERM for graceful shutdown."""
@@ -141,23 +151,51 @@ class AutoPilot:
         signal.signal(signal.SIGTERM, self.stop)
 
     def startup_check(self) -> bool:
-        """Self-test before starting loop."""
-        logger.info("Performing startup checks...")
-        try:
-            if not self.healer.check_internet():
-                logger.critical("No internet connection.")
+        """
+        Perform pre-flight checks.
+        """
+        logger.info("Performing Startup Checks...")
+        
+        # 1. Check Internet
+        if not self.shs.check_internet():
+            logger.critical("Startup Failed: No Internet Connection.")
+            return False
+            
+        # 2. Check Exchange (Already init in _init_components, check if success)
+        if not self.exchange:
+             # Try one more time if it failed initially
+            if not self._init_exchange():
+                logger.critical("Startup Failed: Exchange Init Error.")
                 return False
             
-            if not self.exchange:
-                logger.critical("Exchange not configured.")
-                return False
-                
-            logger.info("Startup checks passed.")
-            self.notifier.send(NotificationType.INFO, "System Started", "AutoPilot is now online.")
-            return True
+        # 3. Initialize Engines
+        try:
+            from engine.fusion import FusionEngine
+            from core.regime import RegimeEngine
+            from engine.decision_engine import DecisionEngine
+            
+            self.fusion_engine = FusionEngine(RegimeEngine())
+            self.decision_engine = DecisionEngine(self.config)
         except Exception as e:
-            logger.critical(f"Startup failed: {e}")
+            logger.critical(f"Startup Failed: Engine Init Error: {e}")
             return False
+            
+        # 4. NQA Final Assertion (A20)
+        from core.nqa_assertion import FinalAssertion
+        if not FinalAssertion.run_checks(self):
+            logger.critical("Startup Failed: NQA Final Assertion Failed.")
+            return False
+            
+        # 5. System Health Check (A2 Refinement)
+        health_status = self.shs.validate_module_health()
+        if health_status == "CRITICAL":
+            logger.critical("Startup Failed: System Health CRITICAL.")
+            return False
+        elif health_status == "DEGRADED":
+            logger.warning("Startup Proceeding in DEGRADED mode.")
+            
+        logger.info("Startup Checks Passed. Systems Green.")
+        return True
 
     def stop(self, signum=None, frame=None):
         """Graceful shutdown."""
@@ -315,16 +353,23 @@ class AutoPilot:
             
             if pnl < 0:
                 self.guards.record_loss()
+                # NQA A19: Three Wrong Signals Flag
+                if not self.guards.check_three_wrong_signals(self.guards.consecutive_losses):
+                    self.state = AutoPilotState.SHUTDOWN
+                    self.notifier.send(NotificationType.ERROR, "HARD STOP", "3 Consecutive Losses. Shutting down for Retrain.")
+                    self.stop()
             else:
                 self.guards.record_win()
                 
             self.current_position = None
             
-            # Daily Loss Limit
-            if self.daily_pnl < -self.config['trading']['initial_capital'] * self.config['risk']['max_daily_loss']:
-                logger.warning("Daily Loss Limit Hit!")
-                self.scb.trigger("Daily loss limit exceeded")
-                self.notifier.send(NotificationType.ERROR, "Daily Loss Limit", "Trading halted for the day.")
+            # Daily Loss Limit (NQA A19: 0.8%)
+            if not self.guards.check_hard_stop(self.config['trading']['initial_capital'] + self.daily_pnl, 
+                                             self.config['trading']['initial_capital'], 
+                                             self.daily_pnl):
+                self.state = AutoPilotState.SHUTDOWN
+                self.notifier.send(NotificationType.ERROR, "HARD STOP", "Daily Loss Limit Hit. Shutting down.")
+                self.stop()
 
     def _heartbeat(self):
         """Update heartbeat file for external monitoring."""
